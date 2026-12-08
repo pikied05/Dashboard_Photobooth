@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { api } from "./lib/api";
 import { supabase } from "../utils/supabase/client";
 import type { Session } from "@supabase/supabase-js";
+import { leerHuecosDePNG, type Hueco } from "./lib/detectarHuecos";
 
 const BUCKET_FRAMES = "frames";
 
@@ -20,11 +21,29 @@ async function subirImagenMarco(file: File): Promise<string> {
   return rutaArchivo;
 }
 
-async function medirImagen(file: File): Promise<{ ancho_px: number; alto_px: number }> {
-  const bmp = await createImageBitmap(file);
-  const medidas = { ancho_px: bmp.width, alto_px: bmp.height };
-  bmp.close();
-  return medidas;
+// Quita el archivo si algo falla después de subirlo (para no dejar PNG huérfanos)
+async function borrarArchivoMarco(ruta: string) {
+  try { await supabase.storage.from(BUCKET_FRAMES).remove([ruta]); } catch { /* mejor esfuerzo */ }
+}
+
+// URL pública del PNG para mostrarlo en el panel
+function urlMarco(ruta?: string | null): string | null {
+  if (!ruta) return null;
+  return supabase.storage.from(BUCKET_FRAMES).getPublicUrl(ruta).data.publicUrl;
+}
+
+// frames.id es texto (ej. "floral-a3f9"): lo generamos aquí
+function nuevoIdMarco(nombre: string): string {
+  const base = nombre.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 30) || "marco";
+  return `${base}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+export interface MetaMarco {
+  fotos: number;        // para cuántas fotos es el marco (2, 3 o 4)
+  ancho_px: number;     // tamaño real del PNG
+  alto_px: number;
+  slots: Hueco[];       // huecos donde va cada foto (px del PNG) → los usa la cabina para componer
 }
 
 const NAV_ITEMS = [
@@ -78,18 +97,6 @@ function Dashboard({ onSalir }: { onSalir: () => void }) {
     } catch (err) {
       console.error("Error actualizando el marco:", err);
       setMarcos((prev) => prev.map((m) => m.id === id ? { ...m, activo } : m));
-    }
-  };
-
-  const cambiarFotos = async (id: string, n: number, actuales: number[]) => {
-    const nuevas = actuales.includes(n) ? actuales.filter((x) => x !== n) : [...actuales, n].sort();
-    if (nuevas.length === 0) return; // al menos un tipo de foto
-    setMarcos((prev) => prev.map((m) => m.id === id ? { ...m, fotos_compatibles: nuevas } : m));
-    try {
-      await api.marcos.update(id, { fotos_compatibles: nuevas });
-    } catch (err) {
-      console.error("Error actualizando el tipo de foto:", err);
-      setMarcos((prev) => prev.map((m) => m.id === id ? { ...m, fotos_compatibles: actuales } : m));
     }
   };
 
@@ -182,15 +189,24 @@ function Dashboard({ onSalir }: { onSalir: () => void }) {
         <div className="mx-12 border-t border-[#0d0d0d]/10 mb-10" />
         <div className="px-12 pb-12">
           {navActivo === "resumen" && <Resumen totalIngresos={totalIngresos} totalFotos={totalFotos} marcosActivos={marcosActivos} boothActivo={boothActivo} setBoothActivo={setBoothActivo} pagos={pagos} marcos={marcos} />}
-          {navActivo === "marcos" && <Marcos marcos={marcos} toggleMarco={toggleMarco} cambiarFotos={cambiarFotos} arrastreEncima={arrastreEncima} setArrastreEncima={setArrastreEncima} onCrear={async (nombre: string, archivo: File | null, fotos: number[]) => {
-            let archivo_path: string | undefined;
-            let medidas: { ancho_px?: number; alto_px?: number } = {};
-            if (archivo) {
-              medidas = await medirImagen(archivo);
-              archivo_path = await subirImagenMarco(archivo);
+          {navActivo === "marcos" && <Marcos marcos={marcos} toggleMarco={toggleMarco} arrastreEncima={arrastreEncima} setArrastreEncima={setArrastreEncima} onCrear={async (nombre: string, archivo: File, meta: MetaMarco) => {
+            const archivo_path = await subirImagenMarco(archivo);
+            try {
+              const m = await api.marcos.create({
+                id: nuevoIdMarco(nombre),
+                nombre,
+                archivo_path,
+                ancho_px: meta.ancho_px,
+                alto_px: meta.alto_px,
+                fotos_compatibles: [meta.fotos],
+                slots: meta.slots,
+                activo: true,
+              });
+              setMarcos((prev) => [...prev, m]);
+            } catch (err) {
+              await borrarArchivoMarco(archivo_path);   // no dejar el PNG sin registro
+              throw err;
             }
-            const m = await api.marcos.create({ nombre, archivo_path, fotos_compatibles: fotos, ...medidas });
-            setMarcos((prev) => [...prev, m]);
           }} />}
           {navActivo === "fotobooth" && <PanelFotobooth boothActivo={boothActivo} setBoothActivo={setBoothActivo} />}
           {navActivo === "pagos" && <Pagos pagos={pagos} totalIngresos={totalIngresos} eventos={eventos} onActualizar={async (id: string, estado: string) => { await api.pagos.update(id, { estado }); setPagos((prev) => prev.map((p) => p.id === id ? { ...p, estado } : p)); }} />}
@@ -266,47 +282,76 @@ function Resumen({ totalIngresos, totalFotos, marcosActivos, boothActivo, setBoo
 /* ─── Marcos ─── */
 const MAX_MARCO_MB = 10;
 
-function Marcos({ marcos, toggleMarco, cambiarFotos, arrastreEncima, setArrastreEncima, onCrear }: any) {
+function Marcos({ marcos, toggleMarco, arrastreEncima, setArrastreEncima, onCrear }: any) {
   const [nombreNuevo, setNombreNuevo] = useState("");
   const [archivo, setArchivo] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
-  const [fotosSel, setFotosSel] = useState<number[]>([]);
+  const [fotosSel, setFotosSel] = useState<number | null>(null);
+  const [analizando, setAnalizando] = useState(false);
+  const [analisis, setAnalisis] = useState<{ ancho: number; alto: number; huecos: Hueco[] } | null>(null);
   const [guardando, setGuardando] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const alternarFoto = (n: number) =>
-    setFotosSel((prev) => prev.includes(n) ? prev.filter((x) => x !== n) : [...prev, n].sort());
+  const limpiarArchivo = () => {
+    setArchivo(null);
+    setPreviewUrl(null);
+    setAnalisis(null);
+    setFotosSel(null);
+    if (inputRef.current) inputRef.current.value = "";
+  };
 
-  const validarYFijarArchivo = (file: File | undefined | null) => {
+  const validarYFijarArchivo = async (file: File | undefined | null) => {
     setError(null);
     if (!file) return;
-    if (!file.type.startsWith("image/")) {
-      setError("Ese archivo no es una imagen.");
+    if (file.type !== "image/png") {
+      setError("El marco debe ser un PNG con huecos transparentes (no JPG).");
       return;
     }
     if (file.size > MAX_MARCO_MB * 1024 * 1024) {
       setError(`El archivo pesa más de ${MAX_MARCO_MB}MB.`);
       return;
     }
-    setArchivo(file);
-    setPreviewUrl(URL.createObjectURL(file));
-    if (!nombreNuevo.trim()) {
-      setNombreNuevo(file.name.replace(/\.[^/.]+$/, ""));
+
+    setAnalizando(true);
+    try {
+      const res = await leerHuecosDePNG(file);
+      setArchivo(file);
+      setPreviewUrl(URL.createObjectURL(file));
+      setAnalisis(res);
+      // Si la cantidad de huecos es 2, 3 o 4, se elige sola (se puede cambiar)
+      setFotosSel([2, 3, 4].includes(res.huecos.length) ? res.huecos.length : null);
+      if (res.huecos.length === 0) {
+        setError("No encontré huecos transparentes. Exporta el PNG con las zonas de las fotos transparentes.");
+      }
+      if (!nombreNuevo.trim()) {
+        setNombreNuevo(file.name.replace(/\.[^/.]+$/, ""));
+      }
+    } catch {
+      setError("No se pudo leer la imagen.");
+    } finally {
+      setAnalizando(false);
     }
   };
 
+  // El tipo elegido debe coincidir con los huecos del PNG; si no, la cabina no podría colocar las fotos.
+  const huecosDetectados = analisis?.huecos.length ?? 0;
+  const noCoincide = !!analisis && fotosSel !== null && huecosDetectados !== fotosSel;
+  const puedeAgregar = !!archivo && !!analisis && fotosSel !== null && !noCoincide && !!nombreNuevo.trim() && !analizando;
+
   const handleCrear = async () => {
-    if (!nombreNuevo.trim() || fotosSel.length === 0) return;
+    if (!puedeAgregar || !archivo || !analisis || fotosSel === null) return;
     setGuardando(true);
     setError(null);
     try {
-      await onCrear(nombreNuevo.trim(), archivo, fotosSel);
+      await onCrear(nombreNuevo.trim(), archivo, {
+        fotos: fotosSel,
+        ancho_px: analisis.ancho,
+        alto_px: analisis.alto,
+        slots: analisis.huecos,
+      });
       setNombreNuevo("");
-      setFotosSel([]);
-      setArchivo(null);
-      setPreviewUrl(null);
-      if (inputRef.current) inputRef.current.value = "";
+      limpiarArchivo();
     } catch (err: any) {
       console.error("Error subiendo marco:", err);
       setError("No se pudo subir el marco. Intenta de nuevo.");
@@ -330,12 +375,23 @@ function Marcos({ marcos, toggleMarco, cambiarFotos, arrastreEncima, setArrastre
         <input
           ref={inputRef}
           type="file"
-          accept="image/*"
+          accept="image/png"
           className="hidden"
           onChange={(e) => validarYFijarArchivo(e.target.files?.[0])}
         />
-        {previewUrl ? (
-          <img src={previewUrl} alt="Vista previa" className="max-h-24 object-contain" />
+        {previewUrl && analisis ? (
+          <div className="relative inline-block bg-white" style={{ maxHeight: 220 }}>
+            <img src={previewUrl} alt="Vista previa" className="block object-contain" style={{ maxHeight: 220 }} />
+            <svg className="absolute inset-0 w-full h-full" viewBox={`0 0 ${analisis.ancho} ${analisis.alto}`} preserveAspectRatio="none">
+              {analisis.huecos.map((h, i) => (
+                <g key={i}>
+                  <rect x={h.x} y={h.y} width={h.w} height={h.h} fill="rgba(13,13,13,0.12)" stroke="#0d0d0d" strokeWidth={Math.max(2, analisis.ancho / 300)} />
+                  <text x={h.x + h.w / 2} y={h.y + h.h / 2} textAnchor="middle" dominantBaseline="central"
+                    fontSize={Math.max(24, analisis.ancho / 10)} fill="#0d0d0d" fontWeight="bold">{i + 1}</text>
+                </g>
+              ))}
+            </svg>
+          </div>
         ) : (
           <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round" className="text-[#0d0d0d]/40">
             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="17 8 12 3 7 8" /><line x1="12" y1="3" x2="12" y2="15" />
@@ -347,23 +403,42 @@ function Marcos({ marcos, toggleMarco, cambiarFotos, arrastreEncima, setArrastre
           </p>
           <p className="text-[10px] uppercase tracking-[0.15em] text-[#0d0d0d]/30 mt-1">PNG transparente recomendado · máx {MAX_MARCO_MB}MB</p>
         </div>
-        <div className="flex flex-col items-center gap-2 mt-2" onClick={(e) => e.stopPropagation()}>
-          <p className="text-[9px] uppercase tracking-[0.2em] text-[#0d0d0d]/30">Tipo de foto</p>
-          <div className="flex gap-1">
-            {[2, 3, 4].map((n) => (
-              <button key={n} onClick={() => alternarFoto(n)}
-                className={`px-4 py-1.5 text-[10px] uppercase tracking-[0.15em] border transition-colors ${fotosSel.includes(n) ? "bg-[#0d0d0d] text-[#e9e5dc] border-[#0d0d0d]" : "border-[#0d0d0d]/20 text-[#0d0d0d]/50 hover:border-[#0d0d0d]/50"}`}>
-                {n} fotos
-              </button>
-            ))}
+        {analizando && <p className="text-[10px] uppercase tracking-[0.15em] text-[#0d0d0d]/40">Analizando huecos…</p>}
+        {analisis && !analizando && (
+          <div className="flex flex-col items-center gap-2" onClick={(e) => e.stopPropagation()}>
+            <p className="text-[10px] uppercase tracking-[0.15em] text-[#0d0d0d]/50">
+              Huecos detectados: {huecosDetectados} · {analisis.ancho}×{analisis.alto}px
+            </p>
+            <p className="text-[9px] uppercase tracking-[0.2em] text-[#0d0d0d]/30 mt-1">Tipo de foto</p>
+            <div className="flex gap-1">
+              {[2, 3, 4].map((n) => (
+                <button key={n} type="button" onClick={() => setFotosSel(n)}
+                  className={`px-4 py-1.5 text-[10px] uppercase tracking-[0.15em] border transition-colors ${fotosSel === n ? "bg-[#0d0d0d] text-[#e9e5dc] border-[#0d0d0d]" : "border-[#0d0d0d]/20 text-[#0d0d0d]/50 hover:border-[#0d0d0d]/50"}`}>
+                  {n} fotos
+                </button>
+              ))}
+            </div>
+            {noCoincide && (
+              <p className="text-[10px] uppercase tracking-[0.15em] text-red-500 text-center max-w-md">
+                Elegiste {fotosSel} fotos pero el PNG tiene {huecosDetectados} hueco{huecosDetectados === 1 ? "" : "s"}. Cambia la opción o corrige el PNG.
+              </p>
+            )}
+            {!noCoincide && fotosSel === null && huecosDetectados > 0 && (
+              <p className="text-[10px] uppercase tracking-[0.15em] text-[#0d0d0d]/40 text-center max-w-md">
+                Detecté {huecosDetectados} huecos; los marcos admiten 2, 3 o 4 fotos.
+              </p>
+            )}
+            <button type="button" onClick={limpiarArchivo} className="text-[9px] uppercase tracking-[0.2em] text-[#0d0d0d]/30 hover:text-[#0d0d0d]/60 mt-1">
+              Quitar archivo
+            </button>
           </div>
-        </div>
+        )}
         <div className="flex gap-2 mt-2" onClick={(e) => e.stopPropagation()}>
           <input value={nombreNuevo} onChange={(e) => setNombreNuevo(e.target.value)}
             placeholder="Nombre del marco"
             className="px-4 py-2 bg-transparent border border-[#0d0d0d]/20 text-sm font-light focus:outline-none focus:border-[#0d0d0d]/50 placeholder-[#0d0d0d]/30"
             onKeyDown={(e) => e.key === "Enter" && handleCrear()} />
-          <button onClick={handleCrear} disabled={guardando || !nombreNuevo.trim() || fotosSel.length === 0}
+          <button onClick={handleCrear} disabled={guardando || !puedeAgregar}
             className="px-6 py-2 bg-[#0d0d0d] text-[#e9e5dc] text-[10px] uppercase tracking-[0.2em] font-medium hover:bg-[#0d0d0d]/80 transition-colors disabled:opacity-40">
             {guardando ? "Subiendo..." : "Agregar"}
           </button>
@@ -382,28 +457,20 @@ function Marcos({ marcos, toggleMarco, cambiarFotos, arrastreEncima, setArrastre
             {marcos.map((marco: any) => (
               <div key={marco.id} className={`bg-[#e9e5dc] p-5 flex flex-col gap-4 transition-all duration-200 ${!marco.activo ? "opacity-35" : ""}`}>
                 <div className="mx-auto bg-white p-1.5 shadow-sm flex items-center justify-center" style={{ width: 44, height: 64 }}>
-                  {marco.imagen_url ? (
-                    <img src={marco.imagen_url} alt={marco.nombre} className="max-w-full max-h-full object-contain" />
+                  {urlMarco(marco.archivo_path) ? (
+                    <img src={urlMarco(marco.archivo_path)!} alt={marco.nombre} className="max-w-full max-h-full object-contain" />
                   ) : (
                     [...Array(3)].map((_, i) => <div key={i} className="bg-[#d8d4cc] mb-0.5 last:mb-0 w-full" style={{ height: 20 }} />)
                   )}
                 </div>
                 <div className="text-center">
-                  <p className="text-base font-bold leading-none" style={{ fontFamily: "'Playfair Display', serif" }}>{marco.usos}</p>
-                  <p className="text-[9px] uppercase tracking-[0.2em] text-[#0d0d0d]/40 mt-0.5">usos</p>
-                  <p className="text-[10px] font-light text-[#0d0d0d]/60 mt-1.5 truncate">{marco.nombre}</p>
-                </div>
-                <div className="flex justify-center gap-1">
-                  {[2, 3, 4].map((n) => {
-                    const activo = (marco.fotos_compatibles ?? []).includes(n);
-                    return (
-                      <button key={n} title={`Para ${n} fotos`}
-                        onClick={() => cambiarFotos(marco.id, n, marco.fotos_compatibles ?? [])}
-                        className={`w-6 h-6 text-[10px] border transition-colors ${activo ? "bg-[#0d0d0d] text-[#e9e5dc] border-[#0d0d0d]" : "border-[#0d0d0d]/20 text-[#0d0d0d]/30 hover:border-[#0d0d0d]/50"}`}>
-                        {n}
-                      </button>
-                    );
-                  })}
+                  <p className="text-[10px] font-light text-[#0d0d0d]/60 truncate">{marco.nombre}</p>
+                  <p className={`text-[9px] uppercase tracking-[0.15em] mt-1.5 ${(marco.fotos_compatibles ?? []).length ? "text-[#0d0d0d]/40" : "text-red-500"}`}>
+                    {(marco.fotos_compatibles ?? []).length ? `${(marco.fotos_compatibles as number[]).join(" · ")} fotos` : "Sin definir"}
+                  </p>
+                  {marco.archivo_path && (!marco.slots || marco.slots.length === 0) && (
+                    <p className="text-[8px] uppercase tracking-[0.12em] text-red-500 mt-1" title="Sin huecos guardados: la cabina no puede usar este marco. Vuelve a subirlo.">Sin huecos</p>
+                  )}
                 </div>
                 <button onClick={() => toggleMarco(marco.id, marco.activo)}
                   className={`text-[9px] uppercase tracking-[0.2em] font-medium py-1.5 transition-colors ${marco.activo ? "bg-[#0d0d0d] text-[#e9e5dc]" : "bg-[#0d0d0d]/10 text-[#0d0d0d]/40"}`}>

@@ -79,6 +79,7 @@ export const api = {
     },
 
     create: async (d: {
+      id: string;
       nombre: string;
       archivo_path?: string;
       ancho_px?: number;
