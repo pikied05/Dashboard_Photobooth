@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, type ChangeEvent } from "react";
 import { api } from "./lib/api";
 import { supabase } from "../utils/supabase/client";
 import type { Session } from "@supabase/supabase-js";
@@ -54,6 +54,14 @@ const NAV_ITEMS = [
   { id: "eventos", label: "Eventos" },
 ];
 
+// Solo para administradores
+const NAV_ADMIN = [
+  { id: "precios", label: "Precios" },
+  { id: "admins", label: "Admins" },
+];
+
+const TIPOS_TEXTURA = ["image/png", "image/jpeg", "image/webp"];
+
 const MESES = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"];
 
 function formatFecha(iso: string) {
@@ -75,12 +83,18 @@ function Dashboard({ onSalir }: { onSalir: () => void }) {
   const [eventos, setEventos] = useState<any[]>([]);
   const [cargando, setCargando] = useState(true);
   const [arrastreEncima, setArrastreEncima] = useState(false);
+  const [paquetes, setPaquetes] = useState<any[]>([]);
+  const [perfil, setPerfil] = useState<{ rol: string; cabina_id: string | null; email: string | null }>({ rol: "cabina", cabina_id: null, email: null });
+  const esAdmin = perfil.rol === "admin";
+  const navItems = esAdmin ? [...NAV_ITEMS, ...NAV_ADMIN] : NAV_ITEMS;
 
   const cargarDatos = useCallback(async () => {
     // cada tabla carga por separado: si una falla (p. ej. permisos), las demás siguen
-    const [m, p, e, modoGuardado] = await Promise.allSettled([
-      api.marcos.list(), api.pagos.list(), api.eventos.list(), api.cabinas.modo(),
+    const [m, p, e, modoGuardado, perf, paq] = await Promise.allSettled([
+      api.marcos.list(), api.pagos.list(), api.eventos.list(), api.cabinas.modo(), api.perfil.mio(), api.paquetes.list(),
     ]);
+    if (perf.status === "fulfilled") setPerfil(perf.value); else console.error("Error cargando el perfil (se trata como cabina):", perf.reason);
+    if (paq.status === "fulfilled") setPaquetes(paq.value); else console.error("Error cargando paquetes:", paq.reason);
     if (m.status === "fulfilled") setMarcos(m.value); else console.error("Error cargando marcos (frames):", m.reason);
     if (p.status === "fulfilled") setPagos(p.value); else console.error("Error cargando pagos (sesiones):", p.reason);
     if (e.status === "fulfilled") setEventos(e.value); else console.error("Error cargando eventos:", e.reason);
@@ -133,10 +147,10 @@ function Dashboard({ onSalir }: { onSalir: () => void }) {
       <aside className="w-56 flex-none flex flex-col border-r border-[#0d0d0d]/10 py-8 px-6">
         <div className="mb-12">
           <p className="text-xs uppercase tracking-[0.2em] text-[#0d0d0d]/40 mb-1">Photo Booth</p>
-          <p className="text-lg font-light tracking-wide">Admin</p>
+          <p className="text-lg font-light tracking-wide">{esAdmin ? "Admin" : "Cabina"}</p>
         </div>
         <nav className="flex-1 space-y-1">
-          {NAV_ITEMS.map(({ id, label }) => (
+          {navItems.map(({ id, label }) => (
             <button key={id} onClick={() => setNavActivo(id)}
               className={`w-full text-left px-0 py-2.5 text-sm transition-all duration-150 border-b border-transparent ${navActivo === id ? "text-[#0d0d0d] font-medium border-b-[#0d0d0d]" : "text-[#0d0d0d]/40 hover:text-[#0d0d0d]/70 font-light"}`}>
               {label}
@@ -179,23 +193,37 @@ function Dashboard({ onSalir }: { onSalir: () => void }) {
         )}
         <header className="px-12 pt-10 pb-8 flex items-start justify-between">
           <h1 className="text-4xl text-[#0d0d0d]" style={{ fontFamily: "'Playfair Display', serif", fontStyle: "italic" }}>
-            {NAV_ITEMS.find((n) => n.id === navActivo)?.label}
+            {navItems.find((n) => n.id === navActivo)?.label}
           </h1>
           <p className="text-[7rem] font-bold leading-none select-none text-[#0d0d0d]/[0.06]"
             style={{ fontFamily: "'Playfair Display', serif" }}>
-            {navActivo === "resumen" ? "01" : navActivo === "marcos" ? "02" : navActivo === "fotobooth" ? "03" : navActivo === "pagos" ? "04" : "05"}
+            {String(Math.max(0, navItems.findIndex((n) => n.id === navActivo)) + 1).padStart(2, "0")}
           </p>
         </header>
         <div className="mx-12 border-t border-[#0d0d0d]/10 mb-10" />
         <div className="px-12 pb-12">
           {navActivo === "resumen" && <Resumen totalIngresos={totalIngresos} totalFotos={totalFotos} marcosActivos={marcosActivos} boothActivo={boothActivo} setBoothActivo={setBoothActivo} pagos={pagos} marcos={marcos} />}
-          {navActivo === "marcos" && <Marcos marcos={marcos} toggleMarco={toggleMarco} arrastreEncima={arrastreEncima} setArrastreEncima={setArrastreEncima} onCrear={async (nombre: string, archivo: File, meta: MetaMarco) => {
-            const archivo_path = await subirImagenMarco(archivo);
+          {navActivo === "marcos" && <Marcos marcos={marcos} toggleMarco={toggleMarco} arrastreEncima={arrastreEncima} setArrastreEncima={setArrastreEncima} esAdmin={esAdmin} onTextura={async (id: string, file: File) => {
+            const ruta = await subirImagenMarco(file);
             try {
+              const anterior = marcos.find((x) => x.id === id)?.textura_path;
+              const fila = await api.marcos.setTextura(id, ruta);
+              setMarcos((prev) => prev.map((x) => x.id === id ? { ...x, textura_path: fila.textura_path, textura_url: urlMarco(fila.textura_path) } : x));
+              if (anterior) await borrarArchivoMarco(anterior);
+            } catch (err) {
+              await borrarArchivoMarco(ruta);
+              throw err;
+            }
+          }} onCrear={async (nombre: string, archivo: File, meta: MetaMarco, textura?: File | null) => {
+            const archivo_path = await subirImagenMarco(archivo);
+            let textura_path: string | undefined;
+            try {
+              if (textura) textura_path = await subirImagenMarco(textura);
               const m = await api.marcos.create({
                 id: nuevoIdMarco(nombre),
                 nombre,
                 archivo_path,
+                textura_path,
                 ancho_px: meta.ancho_px,
                 alto_px: meta.alto_px,
                 fotos_compatibles: [meta.fotos],
@@ -205,9 +233,12 @@ function Dashboard({ onSalir }: { onSalir: () => void }) {
               setMarcos((prev) => [...prev, m]);
             } catch (err) {
               await borrarArchivoMarco(archivo_path);   // no dejar el PNG sin registro
+              if (textura_path) await borrarArchivoMarco(textura_path);
               throw err;
             }
           }} />}
+          {navActivo === "precios" && esAdmin && <Precios paquetes={paquetes} onGuardar={async (id: string, precio: number) => { await api.paquetes.setPrecio(id, precio); setPaquetes((prev) => prev.map((p) => p.id === id ? { ...p, precio } : p)); }} />}
+          {navActivo === "admins" && esAdmin && <Admins miEmail={perfil.email} miCabinaId={perfil.cabina_id} />}
           {navActivo === "fotobooth" && <PanelFotobooth boothActivo={boothActivo} setBoothActivo={setBoothActivo} />}
           {navActivo === "pagos" && <Pagos pagos={pagos} totalIngresos={totalIngresos} eventos={eventos} onActualizar={async (id: string, estado: string) => { await api.pagos.update(id, { estado }); setPagos((prev) => prev.map((p) => p.id === id ? { ...p, estado } : p)); }} />}
           {navActivo === "eventos" && <PanelEventos eventos={eventos} onCrear={async (ev: any) => { const nuevo = await api.eventos.create(ev); setEventos((prev) => [...prev, nuevo]); }} onActualizar={async (id: number, data: any) => { const actualizado = await api.eventos.update(id, data); setEventos((prev) => prev.map((e) => e.id === id ? actualizado : e)); }} onEliminar={async (id: number) => { await api.eventos.delete(id); setEventos((prev) => prev.filter((e) => e.id !== id)); }} />}
@@ -282,7 +313,7 @@ function Resumen({ totalIngresos, totalFotos, marcosActivos, boothActivo, setBoo
 /* ─── Marcos ─── */
 const MAX_MARCO_MB = 10;
 
-function Marcos({ marcos, toggleMarco, arrastreEncima, setArrastreEncima, onCrear }: any) {
+function Marcos({ marcos, toggleMarco, arrastreEncima, setArrastreEncima, onCrear, onTextura, esAdmin }: any) {
   const [nombreNuevo, setNombreNuevo] = useState("");
   const [archivo, setArchivo] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
@@ -293,7 +324,51 @@ function Marcos({ marcos, toggleMarco, arrastreEncima, setArrastreEncima, onCrea
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
+  // Textura del marco (opcional): la cabina la usa en la miniatura de la pantalla de marcos
+  const [textura, setTextura] = useState<File | null>(null);
+  const [texturaPreview, setTexturaPreview] = useState<string | null>(null);
+  const texturaRef = useRef<HTMLInputElement>(null);
+  const texturaCardRef = useRef<HTMLInputElement>(null);
+  const destinoTextura = useRef<string | null>(null);
+  const [subiendoTextura, setSubiendoTextura] = useState<string | null>(null);
+
+  const mensajeTextura = (f: File): string | null => {
+    if (!TIPOS_TEXTURA.includes(f.type)) return "La textura debe ser PNG, JPG o WebP.";
+    if (f.size > MAX_MARCO_MB * 1024 * 1024) return `La textura pesa más de ${MAX_MARCO_MB}MB.`;
+    return null;
+  };
+
+  const elegirTextura = (f: File | undefined | null) => {
+    if (!f) return;
+    const msg = mensajeTextura(f);
+    if (msg) { setError(msg); return; }
+    setError(null);
+    setTextura(f);
+    setTexturaPreview(URL.createObjectURL(f));
+  };
+
+  const quitarTextura = () => {
+    setTextura(null);
+    setTexturaPreview(null);
+    if (texturaRef.current) texturaRef.current.value = "";
+  };
+
+  const alElegirTexturaDeMarco = async (e: ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    e.target.value = "";
+    const id = destinoTextura.current;
+    if (!f || !id) return;
+    const msg = mensajeTextura(f);
+    if (msg) { setError(msg); return; }
+    setError(null);
+    setSubiendoTextura(id);
+    try { await onTextura(id, f); }
+    catch (err) { console.error("Error subiendo textura:", err); setError("No se pudo subir la textura. Intenta de nuevo."); }
+    finally { setSubiendoTextura(null); }
+  };
+
   const limpiarArchivo = () => {
+    quitarTextura();
     setArchivo(null);
     setPreviewUrl(null);
     setAnalisis(null);
@@ -349,7 +424,7 @@ function Marcos({ marcos, toggleMarco, arrastreEncima, setArrastreEncima, onCrea
         ancho_px: analisis.ancho,
         alto_px: analisis.alto,
         slots: analisis.huecos,
-      });
+      }, textura);
       setNombreNuevo("");
       limpiarArchivo();
     } catch (err: any) {
@@ -362,6 +437,11 @@ function Marcos({ marcos, toggleMarco, arrastreEncima, setArrastreEncima, onCrea
 
   return (
     <div className="space-y-10">
+      {!esAdmin ? (
+        <p className="text-[10px] uppercase tracking-[0.2em] text-[#0d0d0d]/40">
+          Solo un administrador puede subir marcos. Aquí puedes verlos.
+        </p>
+      ) : (
       <div
         onDragOver={(e) => { e.preventDefault(); setArrastreEncima(true); }}
         onDragLeave={() => setArrastreEncima(false)}
@@ -428,6 +508,26 @@ function Marcos({ marcos, toggleMarco, arrastreEncima, setArrastreEncima, onCrea
                 Detecté {huecosDetectados} huecos; los marcos admiten 2, 3 o 4 fotos.
               </p>
             )}
+            <div className="flex flex-col items-center gap-2 mt-3 pt-3 border-t border-[#0d0d0d]/10 w-full max-w-md">
+              <p className="text-[9px] uppercase tracking-[0.2em] text-[#0d0d0d]/30">Textura del marco (opcional)</p>
+              <p className="text-[10px] font-light text-[#0d0d0d]/40 text-center">
+                Imagen con el diseño o papel del marco. El software la usa en la miniatura de la pantalla de marcos, así se ve mejor que el PNG con huecos.
+              </p>
+              {textura ? (
+                <div className="flex items-center gap-3">
+                  {texturaPreview && <img src={texturaPreview} alt="Textura" className="w-10 h-10 object-cover border border-[#0d0d0d]/20" />}
+                  <span className="text-[10px] font-light text-[#0d0d0d]/60 max-w-[200px] truncate">{textura.name}</span>
+                  <button type="button" onClick={quitarTextura} className="text-[9px] uppercase tracking-[0.2em] text-[#0d0d0d]/30 hover:text-[#0d0d0d]/60">Quitar</button>
+                </div>
+              ) : (
+                <button type="button" onClick={() => texturaRef.current?.click()}
+                  className="px-4 py-1.5 text-[10px] uppercase tracking-[0.15em] border border-[#0d0d0d]/20 text-[#0d0d0d]/50 hover:border-[#0d0d0d]/50 transition-colors">
+                  Elegir textura
+                </button>
+              )}
+              <input ref={texturaRef} type="file" accept="image/png,image/jpeg,image/webp" className="hidden"
+                onChange={(e) => elegirTextura(e.target.files?.[0])} />
+            </div>
             <button type="button" onClick={limpiarArchivo} className="text-[9px] uppercase tracking-[0.2em] text-[#0d0d0d]/30 hover:text-[#0d0d0d]/60 mt-1">
               Quitar archivo
             </button>
@@ -445,6 +545,8 @@ function Marcos({ marcos, toggleMarco, arrastreEncima, setArrastreEncima, onCrea
         </div>
         {error && <p className="text-[10px] uppercase tracking-[0.15em] text-red-500">{error}</p>}
       </div>
+      )}
+      <input ref={texturaCardRef} type="file" accept="image/png,image/jpeg,image/webp" className="hidden" onChange={alElegirTexturaDeMarco} />
       <div>
         <div className="flex items-center justify-between mb-6">
           <p className="text-[10px] uppercase tracking-[0.2em] text-[#0d0d0d]/40">Marcos instalados ({marcos.length})</p>
@@ -468,12 +570,22 @@ function Marcos({ marcos, toggleMarco, arrastreEncima, setArrastreEncima, onCrea
                   <p className={`text-[9px] uppercase tracking-[0.15em] mt-1.5 ${(marco.fotos_compatibles ?? []).length ? "text-[#0d0d0d]/40" : "text-red-500"}`}>
                     {(marco.fotos_compatibles ?? []).length ? `${(marco.fotos_compatibles as number[]).join(" · ")} fotos` : "Sin definir"}
                   </p>
+                  <p className={`text-[8px] uppercase tracking-[0.12em] mt-1 ${marco.textura_path ? "text-[#0d0d0d]/40" : "text-[#0d0d0d]/25"}`}>
+                    {subiendoTextura === marco.id ? "Subiendo…" : marco.textura_path ? "Con textura" : "Sin textura"}
+                  </p>
+                  {esAdmin && (
+                    <button type="button" disabled={subiendoTextura === marco.id}
+                      onClick={() => { destinoTextura.current = marco.id; texturaCardRef.current?.click(); }}
+                      className="text-[8px] uppercase tracking-[0.15em] text-[#0d0d0d]/40 hover:text-[#0d0d0d]/80 underline underline-offset-2 mt-0.5 disabled:opacity-40">
+                      {marco.textura_path ? "Cambiar textura" : "Subir textura"}
+                    </button>
+                  )}
                   {marco.archivo_path && (!marco.slots || marco.slots.length === 0) && (
                     <p className="text-[8px] uppercase tracking-[0.12em] text-red-500 mt-1" title="Sin huecos guardados: la cabina no puede usar este marco. Vuelve a subirlo.">Sin huecos</p>
                   )}
                 </div>
-                <button onClick={() => toggleMarco(marco.id, marco.activo)}
-                  className={`text-[9px] uppercase tracking-[0.2em] font-medium py-1.5 transition-colors ${marco.activo ? "bg-[#0d0d0d] text-[#e9e5dc]" : "bg-[#0d0d0d]/10 text-[#0d0d0d]/40"}`}>
+                <button onClick={() => esAdmin && toggleMarco(marco.id, marco.activo)} disabled={!esAdmin}
+                  className={`text-[9px] uppercase tracking-[0.2em] font-medium py-1.5 transition-colors disabled:cursor-default ${marco.activo ? "bg-[#0d0d0d] text-[#e9e5dc]" : "bg-[#0d0d0d]/10 text-[#0d0d0d]/40"}`}>
                   {marco.activo ? "Activo" : "Inactivo"}
                 </button>
               </div>
@@ -931,6 +1043,158 @@ function NuevaPassword({ onListo }: { onListo: () => void }) {
             {guardando ? "Guardando..." : "Guardar contraseña"}
           </button>
         </div>
+      </div>
+    </div>
+  );
+}
+
+/* ─── Precios ─── */
+function Precios({ paquetes, onGuardar }: any) {
+  const [borrador, setBorrador] = useState<Record<string, string>>({});
+  const [guardando, setGuardando] = useState<string | null>(null);
+  const [guardado, setGuardado] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const valor = (p: any) => borrador[p.id] ?? String(p.precio ?? 0);
+  const cambiado = (p: any) => borrador[p.id] !== undefined && Number(borrador[p.id]) !== Number(p.precio);
+
+  const guardar = async (p: any) => {
+    const n = Number(borrador[p.id]);
+    if (borrador[p.id] === "" || !Number.isFinite(n) || n < 0) {
+      setError("Escribe un precio válido (0 o más).");
+      return;
+    }
+    setError(null);
+    setGuardado(null);
+    setGuardando(p.id);
+    try {
+      await onGuardar(p.id, n);
+      setBorrador((prev) => { const c = { ...prev }; delete c[p.id]; return c; });
+      setGuardado(p.id);
+    } catch (err) {
+      console.error("Error guardando precio:", err);
+      setError("No se pudo guardar el precio. Revisa tu conexión o tus permisos.");
+    } finally {
+      setGuardando(null);
+    }
+  };
+
+  return (
+    <div className="space-y-8 max-w-3xl">
+      <p className="text-sm font-light text-[#0d0d0d]/60">
+        Elige cuánto cobra la cabina por cada paquete. Los cambios llegan solos a la cabina; no hace falta reiniciarla.
+      </p>
+      {paquetes.length === 0 ? (
+        <p className="text-sm font-light text-[#0d0d0d]/30">No hay paquetes registrados.</p>
+      ) : (
+        <div className="border-t border-[#0d0d0d]/10">
+          {paquetes.map((p: any) => (
+            <div key={p.id} className="flex items-center gap-6 py-5 border-b border-[#0d0d0d]/10">
+              <div className="flex-1 min-w-0">
+                <p className="text-sm font-medium truncate">{p.nombre}</p>
+                <p className="text-[10px] uppercase tracking-[0.15em] text-[#0d0d0d]/40 mt-1">
+                  {p.num_fotos} fotos{p.incluye_mini_strip ? " · con mini strip" : ""}{p.activo === false ? " · inactivo" : ""}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-sm text-[#0d0d0d]/40">$</span>
+                <input type="number" inputMode="decimal" min={0} step={1} value={valor(p)}
+                  onChange={(e) => { setGuardado(null); setBorrador((prev) => ({ ...prev, [p.id]: e.target.value })); }}
+                  onKeyDown={(e) => e.key === "Enter" && cambiado(p) && guardar(p)}
+                  className="w-24 px-3 py-2 bg-transparent border border-[#0d0d0d]/20 text-sm text-right focus:outline-none focus:border-[#0d0d0d]/50" />
+                <span className="text-[10px] uppercase tracking-[0.15em] text-[#0d0d0d]/40">MXN</span>
+              </div>
+              <button onClick={() => guardar(p)} disabled={!cambiado(p) || guardando === p.id}
+                className="w-28 px-4 py-2 bg-[#0d0d0d] text-[#e9e5dc] text-[10px] uppercase tracking-[0.2em] font-medium hover:bg-[#0d0d0d]/80 transition-colors disabled:opacity-30">
+                {guardando === p.id ? "Guardando…" : guardado === p.id ? "Guardado" : "Guardar"}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      {error && <p className="text-[10px] uppercase tracking-[0.15em] text-red-500">{error}</p>}
+    </div>
+  );
+}
+
+/* ─── Admins ─── */
+function Admins({ miEmail, miCabinaId }: any) {
+  const [lista, setLista] = useState<any[]>([]);
+  const [cargando, setCargando] = useState(true);
+  const [correo, setCorreo] = useState("");
+  const [password, setPassword] = useState("");
+  const [guardando, setGuardando] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [aviso, setAviso] = useState<string | null>(null);
+
+  const cargar = useCallback(async () => {
+    try { setLista(await api.admins.list()); }
+    catch (err) { console.error("Error cargando admins:", err); }
+    setCargando(false);
+  }, []);
+  useEffect(() => { cargar(); }, [cargar]);
+
+  const crear = async () => {
+    setError(null);
+    setAviso(null);
+    const email = correo.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { setError("Escribe un correo válido."); return; }
+    if (password.length < 8) { setError("La contraseña debe tener al menos 8 caracteres."); return; }
+    setGuardando(true);
+    try {
+      const r = await api.admins.crear(email, password, miCabinaId);
+      setAviso(r.requiereConfirmar
+        ? `Cuenta creada. Le llegó un correo a ${email} para confirmarla; debe abrirlo antes de entrar.`
+        : `Listo: ${email} ya puede entrar al dashboard.`);
+      setCorreo("");
+      setPassword("");
+      cargar();
+    } catch (err: any) {
+      console.error("Error creando admin:", err);
+      setError(err?.message || "No se pudo crear el administrador.");
+    } finally {
+      setGuardando(false);
+    }
+  };
+
+  return (
+    <div className="space-y-10 max-w-3xl">
+      <div className="space-y-4">
+        <p className="text-sm font-light text-[#0d0d0d]/60">
+          Crea otra cuenta de administrador. Podrá subir marcos, cambiar precios y crear más administradores. Dale su contraseña por un medio seguro.
+        </p>
+        <div className="flex flex-wrap gap-2">
+          <input type="email" value={correo} onChange={(e) => setCorreo(e.target.value)} placeholder="Correo del nuevo admin"
+            className="flex-1 min-w-[220px] px-4 py-2 bg-transparent border border-[#0d0d0d]/20 text-sm font-light focus:outline-none focus:border-[#0d0d0d]/50 placeholder-[#0d0d0d]/30" />
+          <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Contraseña (mín. 8)"
+            onKeyDown={(e) => e.key === "Enter" && crear()}
+            className="w-56 px-4 py-2 bg-transparent border border-[#0d0d0d]/20 text-sm font-light focus:outline-none focus:border-[#0d0d0d]/50 placeholder-[#0d0d0d]/30" />
+          <button onClick={crear} disabled={guardando || !correo.trim() || !password}
+            className="px-6 py-2 bg-[#0d0d0d] text-[#e9e5dc] text-[10px] uppercase tracking-[0.2em] font-medium hover:bg-[#0d0d0d]/80 transition-colors disabled:opacity-40">
+            {guardando ? "Creando…" : "Crear admin"}
+          </button>
+        </div>
+        {error && <p className="text-[10px] uppercase tracking-[0.15em] text-red-500">{error}</p>}
+        {aviso && <p className="text-[10px] uppercase tracking-[0.15em] text-[#0d0d0d]/60">{aviso}</p>}
+      </div>
+      <div>
+        <p className="text-[10px] uppercase tracking-[0.2em] text-[#0d0d0d]/40 mb-4">Administradores ({lista.length})</p>
+        {cargando ? (
+          <p className="text-sm font-light text-[#0d0d0d]/30">Cargando…</p>
+        ) : lista.length === 0 ? (
+          <p className="text-sm font-light text-[#0d0d0d]/30">Sin administradores registrados.</p>
+        ) : (
+          <div className="border-t border-[#0d0d0d]/10">
+            {lista.map((a: any) => (
+              <div key={a.user_id} className="py-3 border-b border-[#0d0d0d]/10 flex items-center justify-between">
+                <span className="text-sm font-light">{a.email || "(sin correo guardado)"}</span>
+                {a.email && a.email === miEmail && (
+                  <span className="text-[9px] uppercase tracking-[0.2em] text-[#0d0d0d]/40">Tú</span>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );

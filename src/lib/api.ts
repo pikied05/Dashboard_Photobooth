@@ -1,4 +1,6 @@
+import { createClient } from "@supabase/supabase-js";
 import { supabase } from "../../utils/supabase/client";
+import { projectId, publicAnonKey } from "../../utils/supabase/info";
 
 // Todo va directo a Supabase con la sesión del usuario (sin Edge Function).
 // Las políticas RLS de cada tabla deciden qué puede leer o escribir.
@@ -30,7 +32,7 @@ function slug(texto: string): string {
 
 // frames (tabla de Unity) → forma que usa el dashboard
 function frameAMarco(f: any, usos = 0) {
-  return { ...f, usos, imagen_url: urlFrame(f.archivo_path) };
+  return { ...f, usos, imagen_url: urlFrame(f.archivo_path), textura_url: urlFrame(f.textura_path) };
 }
 
 // sesiones (tabla de Unity) → forma que usa el panel de pagos
@@ -82,6 +84,7 @@ export const api = {
       id: string;
       nombre: string;
       archivo_path?: string;
+      textura_path?: string;
       ancho_px?: number;
       alto_px?: number;
       fotos_compatibles?: number[];
@@ -102,6 +105,8 @@ export const api = {
             id: `${slug(d.nombre)}_${Date.now().toString(36)}`,
             nombre: d.nombre,
             archivo_path: d.archivo_path ?? null,
+            // solo se manda si hay textura (así funciona aunque la columna aún no exista)
+            ...(d.textura_path ? { textura_path: d.textura_path } : {}),
             ancho_px: d.ancho_px ?? null,
             alto_px: d.alto_px ?? null,
             fotos_compatibles: d.fotos_compatibles ?? [2, 3, 4],
@@ -122,6 +127,62 @@ export const api = {
       if (data.fotos_compatibles?.length) cambios.fotos_compatibles = data.fotos_compatibles;
       ok(await supabase.from("frames").update(cambios).eq("id", id).select().single());
       return { ok: true };
+    },
+
+    // Pone o reemplaza la textura de un marco ya subido
+    setTextura: async (id: string, textura_path: string) => {
+      const fila = ok(
+        await supabase
+          .from("frames")
+          .update({ textura_path, actualizado_en: new Date().toISOString() })
+          .eq("id", id)
+          .select()
+          .single()
+      );
+      return fila;
+    },
+  },
+
+  // Precios: la cabina los lee de la tabla paquetes
+  paquetes: {
+    list: async () =>
+      ok(await supabase.from("paquetes").select("*").order("orden", { ascending: true })),
+    setPrecio: async (id: string, precio: number) => {
+      ok(await supabase.from("paquetes").update({ precio }).eq("id", id).select().single());
+      return { ok: true };
+    },
+  },
+
+  // Quién soy: rol (admin / cabina) y a qué cabina pertenezco
+  perfil: {
+    mio: async (): Promise<{ rol: string; cabina_id: string | null; email: string | null }> => {
+      const { data: u } = await supabase.auth.getUser();
+      const id = u.user?.id;
+      if (!id) throw new Error("Sin sesión");
+      const fila = ok(
+        await supabase.from("perfiles").select("rol, cabina_id").eq("user_id", id).maybeSingle()
+      );
+      return { rol: fila?.rol ?? "cabina", cabina_id: fila?.cabina_id ?? null, email: u.user?.email ?? null };
+    },
+  },
+
+  // Administradores del panel
+  admins: {
+    list: async () =>
+      ok(await supabase.from("perfiles").select("user_id, email, rol, cabina_id").eq("rol", "admin")),
+
+    // Crea la cuenta con un cliente aparte (para no cerrar TU sesión) y le da el rol admin.
+    crear: async (email: string, password: string, cabina_id: string | null) => {
+      const aislado = createClient(`https://${projectId}.supabase.co`, publicAnonKey, {
+        auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+      });
+      const { data, error } = await aislado.auth.signUp({ email, password });
+      if (error) throw new Error(error.message);
+      const nuevo = data.user;
+      if (!nuevo || (nuevo.identities && nuevo.identities.length === 0))
+        throw new Error("Ese correo ya tiene una cuenta.");
+      ok(await supabase.from("perfiles").insert({ user_id: nuevo.id, email, rol: "admin", cabina_id }));
+      return { id: nuevo.id, requiereConfirmar: !data.session };
     },
   },
 
