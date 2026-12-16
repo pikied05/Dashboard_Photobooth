@@ -218,6 +218,17 @@ export const api = {
       if (!filas.length) return "cabina";
       return filas.every((c) => c.modo_cobro_activo) ? "cabina" : "evento";
     },
+    // Modo prueba = la cabina NO imprime (cabinas.modo_prueba = true)
+    prueba: async (): Promise<boolean> => {
+      const filas: any[] = ok(await supabase.from("cabinas").select("id, modo_prueba"));
+      return filas.some((c) => c.modo_prueba);
+    },
+    setPrueba: async (activo: boolean) => {
+      const filas: any[] = ok(
+        await supabase.from("cabinas").update({ modo_prueba: activo }).neq("id", "").select("id")
+      );
+      if (!filas.length) throw new Error("No se actualizó ninguna cabina (¿permisos?)");
+    },
     setModo: async (modo: "cabina" | "evento") => {
       const filas: any[] = ok(
         await supabase

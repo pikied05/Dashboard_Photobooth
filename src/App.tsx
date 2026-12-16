@@ -78,6 +78,8 @@ function Dashboard({ onSalir }: { onSalir: () => void }) {
   const [boothActivo, setBoothActivo] = useState(true);
   const [modo, setModo] = useState<"cabina" | "evento">("cabina");
   const [guardandoModo, setGuardandoModo] = useState(false);
+  const [prueba, setPrueba] = useState(false);
+  const [guardandoPrueba, setGuardandoPrueba] = useState(false);
   const [marcos, setMarcos] = useState<any[]>([]);
   const [pagos, setPagos] = useState<any[]>([]);
   const [eventos, setEventos] = useState<any[]>([]);
@@ -90,9 +92,10 @@ function Dashboard({ onSalir }: { onSalir: () => void }) {
 
   const cargarDatos = useCallback(async () => {
     // cada tabla carga por separado: si una falla (p. ej. permisos), las demás siguen
-    const [m, p, e, modoGuardado, perf, paq] = await Promise.allSettled([
-      api.marcos.list(), api.pagos.list(), api.eventos.list(), api.cabinas.modo(), api.perfil.mio(), api.paquetes.list(),
+    const [m, p, e, modoGuardado, perf, paq, pru] = await Promise.allSettled([
+      api.marcos.list(), api.pagos.list(), api.eventos.list(), api.cabinas.modo(), api.perfil.mio(), api.paquetes.list(), api.cabinas.prueba(),
     ]);
+    if (pru.status === "fulfilled") setPrueba(pru.value); else console.error("Error cargando modo prueba (¿falta la columna modo_prueba? corre la migración 003):", pru.reason);
     if (perf.status === "fulfilled") setPerfil(perf.value); else console.error("Error cargando el perfil (se trata como cabina):", perf.reason);
     if (paq.status === "fulfilled") setPaquetes(paq.value); else console.error("Error cargando paquetes:", paq.reason);
     if (m.status === "fulfilled") setMarcos(m.value); else console.error("Error cargando marcos (frames):", m.reason);
@@ -127,6 +130,21 @@ function Dashboard({ onSalir }: { onSalir: () => void }) {
       alert("No se pudo cambiar el modo. Revisa tu conexión e inténtalo de nuevo.");
     }
     setGuardandoModo(false);
+  };
+
+  const cambiarPrueba = async () => {
+    if (guardandoPrueba) return;
+    const anterior = prueba;
+    setPrueba(!anterior);
+    setGuardandoPrueba(true);
+    try {
+      await api.cabinas.setPrueba(!anterior);
+    } catch (err) {
+      console.error("Error guardando el modo prueba:", err);
+      setPrueba(anterior);
+      alert("No se pudo cambiar el modo prueba. Revisa tu conexión e inténtalo de nuevo.");
+    }
+    setGuardandoPrueba(false);
   };
 
   const totalIngresos = pagos.filter((p) => p.estado === "Pagado").reduce((s, p) => s + Number(p.monto), 0);
@@ -169,6 +187,12 @@ function Dashboard({ onSalir }: { onSalir: () => void }) {
               ))}
             </div>
           </div>
+          <button onClick={cambiarPrueba} disabled={guardandoPrueba}
+            title="Con el modo prueba encendido la cabina no manda nada a la impresora"
+            className={`w-full mb-3 flex items-center gap-2.5 px-4 py-3 rounded-full text-xs uppercase tracking-[0.15em] font-medium transition-all duration-300 disabled:opacity-60 ${prueba ? "bg-[#0d0d0d] text-[#e9e5dc]" : "bg-[#0d0d0d]/10 text-[#0d0d0d]/50"}`}>
+            <span className={`w-1.5 h-1.5 rounded-full flex-none ${prueba ? "bg-[#e9e5dc]" : "bg-[#0d0d0d]/30"}`} />
+            {prueba ? "Modo prueba: sin imprimir" : "Impresión normal"}
+          </button>
           <button onClick={() => setBoothActivo((v) => !v)}
             className={`w-full flex items-center gap-2.5 px-4 py-3 rounded-full text-xs uppercase tracking-[0.15em] font-medium transition-all duration-300 ${boothActivo ? "bg-[#0d0d0d] text-[#e9e5dc]" : "bg-[#0d0d0d]/10 text-[#0d0d0d]/50"}`}>
             <span className={`w-1.5 h-1.5 rounded-full flex-none ${boothActivo ? "bg-[#e9e5dc]" : "bg-[#0d0d0d]/30"}`} />
@@ -183,6 +207,14 @@ function Dashboard({ onSalir }: { onSalir: () => void }) {
 
       {/* Main */}
       <main className="flex-1 overflow-y-auto">
+        {prueba && (
+          <div className="mx-12 mt-8 px-4 py-2.5 bg-[#0d0d0d] text-[#e9e5dc] text-[10px] uppercase tracking-[0.2em] flex items-center justify-between">
+            <span>Modo prueba activo · la cabina no imprime</span>
+            <button onClick={cambiarPrueba} className="underline underline-offset-4 hover:opacity-70">
+              Volver a imprimir
+            </button>
+          </div>
+        )}
         {modo === "evento" && (
           <div className="mx-12 mt-8 px-4 py-2.5 bg-[#0d0d0d] text-[#e9e5dc] text-[10px] uppercase tracking-[0.2em] flex items-center justify-between">
             <span>Modo evento activo · la cabina no cobra</span>
