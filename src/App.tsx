@@ -56,7 +56,7 @@ const NAV_ITEMS = [
 
 // Solo para administradores
 const NAV_ADMIN = [
-  { id: "precios", label: "Precios" },
+  { id: "precios", label: "Paquetes" },
   { id: "admins", label: "Admins" },
 ];
 
@@ -80,6 +80,7 @@ function Dashboard({ onSalir }: { onSalir: () => void }) {
   const [guardandoModo, setGuardandoModo] = useState(false);
   const [prueba, setPrueba] = useState(false);
   const [guardandoPrueba, setGuardandoPrueba] = useState(false);
+  const [fondoMini, setFondoMini] = useState<string | null>(null);
   const [marcos, setMarcos] = useState<any[]>([]);
   const [pagos, setPagos] = useState<any[]>([]);
   const [eventos, setEventos] = useState<any[]>([]);
@@ -92,9 +93,10 @@ function Dashboard({ onSalir }: { onSalir: () => void }) {
 
   const cargarDatos = useCallback(async () => {
     // cada tabla carga por separado: si una falla (p. ej. permisos), las demás siguen
-    const [m, p, e, modoGuardado, perf, paq, pru] = await Promise.allSettled([
-      api.marcos.list(), api.pagos.list(), api.eventos.list(), api.cabinas.modo(), api.perfil.mio(), api.paquetes.list(), api.cabinas.prueba(),
+    const [m, p, e, modoGuardado, perf, paq, pru, fmini] = await Promise.allSettled([
+      api.marcos.list(), api.pagos.list(), api.eventos.list(), api.cabinas.modo(), api.perfil.mio(), api.paquetes.list(), api.cabinas.prueba(), api.cabinas.fondoMini(),
     ]);
+    if (fmini.status === "fulfilled") setFondoMini(fmini.value); else console.error("Error cargando el fondo del mini strip (¿falta la migración 005?):", fmini.reason);
     if (pru.status === "fulfilled") setPrueba(pru.value); else console.error("Error cargando modo prueba (¿falta la columna modo_prueba? corre la migración 003):", pru.reason);
     if (perf.status === "fulfilled") setPerfil(perf.value); else console.error("Error cargando el perfil (se trata como cabina):", perf.reason);
     if (paq.status === "fulfilled") setPaquetes(paq.value); else console.error("Error cargando paquetes:", paq.reason);
@@ -269,7 +271,27 @@ function Dashboard({ onSalir }: { onSalir: () => void }) {
               throw err;
             }
           }} />}
-          {navActivo === "precios" && esAdmin && <Precios paquetes={paquetes} onGuardar={async (id: string, precio: number) => { await api.paquetes.setPrecio(id, precio); setPaquetes((prev) => prev.map((p) => p.id === id ? { ...p, precio } : p)); }} />}
+          {navActivo === "precios" && esAdmin && <Precios paquetes={paquetes}
+            onGuardar={async (id: string, precio: number) => { await api.paquetes.setPrecio(id, precio); setPaquetes((prev) => prev.map((p) => p.id === id ? { ...p, precio } : p)); }}
+            onToggle={async (id: string, activo: boolean) => { await api.paquetes.setActivo(id, activo); setPaquetes((prev) => prev.map((p) => p.id === id ? { ...p, activo } : p)); }}
+            onCrear={async (d: any) => { const nuevo = await api.paquetes.crear(d); setPaquetes((prev) => [...prev, nuevo]); }}
+            onEliminar={async (id: string) => { await api.paquetes.eliminar(id); setPaquetes((prev) => prev.filter((p) => p.id !== id)); }}
+            fondoMiniUrl={urlMarco(fondoMini)}
+            onSubirFondoMini={async (file: File) => {
+              const ruta = await subirImagenMarco(file);
+              try {
+                const anterior = fondoMini;
+                await api.cabinas.setFondoMini(ruta);
+                setFondoMini(ruta);
+                if (anterior) await borrarArchivoMarco(anterior);
+              } catch (err) { await borrarArchivoMarco(ruta); throw err; }
+            }}
+            onQuitarFondoMini={async () => {
+              const anterior = fondoMini;
+              await api.cabinas.setFondoMini(null);
+              setFondoMini(null);
+              if (anterior) await borrarArchivoMarco(anterior);
+            }} />}
           {navActivo === "admins" && esAdmin && <Admins miEmail={perfil.email} miCabinaId={perfil.cabina_id} />}
           {navActivo === "fotobooth" && <PanelFotobooth boothActivo={boothActivo} setBoothActivo={setBoothActivo} />}
           {navActivo === "pagos" && <Pagos pagos={pagos} totalIngresos={totalIngresos} eventos={eventos} onActualizar={async (id: string, estado: string) => { await api.pagos.update(id, { estado }); setPagos((prev) => prev.map((p) => p.id === id ? { ...p, estado } : p)); }} />}
@@ -1080,12 +1102,40 @@ function NuevaPassword({ onListo }: { onListo: () => void }) {
   );
 }
 
-/* ─── Precios ─── */
-function Precios({ paquetes, onGuardar }: any) {
+/* ─── Paquetes y precios ─── */
+function Precios({ paquetes, onGuardar, onToggle, onCrear, onEliminar, fondoMiniUrl, onSubirFondoMini, onQuitarFondoMini }: any) {
   const [borrador, setBorrador] = useState<Record<string, string>>({});
   const [guardando, setGuardando] = useState<string | null>(null);
   const [guardado, setGuardado] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [nombre, setNombre] = useState("");
+  const [numFotos, setNumFotos] = useState(3);
+  const [miniStrip, setMiniStrip] = useState(false);
+  const [precioNuevo, setPrecioNuevo] = useState("");
+  const [creando, setCreando] = useState(false);
+  const [subiendoFondo, setSubiendoFondo] = useState(false);
+  const fondoRef = useRef<HTMLInputElement>(null);
+
+  const elegirFondo = async (e: ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    e.target.value = "";
+    if (!f) return;
+    if (!TIPOS_TEXTURA.includes(f.type)) { setError("El fondo debe ser PNG, JPG o WebP."); return; }
+    if (f.size > MAX_MARCO_MB * 1024 * 1024) { setError(`El fondo pesa más de ${MAX_MARCO_MB}MB.`); return; }
+    setError(null);
+    setSubiendoFondo(true);
+    try { await onSubirFondoMini(f); }
+    catch (err) { console.error("Error subiendo el fondo del mini strip:", err); setError("No se pudo subir el fondo. Revisa tu conexión o tus permisos (corre la migración 005)."); }
+    finally { setSubiendoFondo(false); }
+  };
+
+  const quitarFondo = async () => {
+    setError(null);
+    setSubiendoFondo(true);
+    try { await onQuitarFondoMini(); }
+    catch (err) { console.error("Error quitando el fondo:", err); setError("No se pudo quitar el fondo."); }
+    finally { setSubiendoFondo(false); }
+  };
 
   const valor = (p: any) => borrador[p.id] ?? String(p.precio ?? 0);
   const cambiado = (p: any) => borrador[p.id] !== undefined && Number(borrador[p.id]) !== Number(p.precio);
@@ -1111,39 +1161,153 @@ function Precios({ paquetes, onGuardar }: any) {
     }
   };
 
+  const alternar = async (p: any) => {
+    setError(null);
+    try { await onToggle(p.id, p.activo === false); }
+    catch (err) { console.error("Error cambiando el paquete:", err); setError("No se pudo cambiar el paquete."); }
+  };
+
+  const eliminar = async (p: any) => {
+    if (!window.confirm(`¿Eliminar "${p.nombre}" para siempre? Si solo quieres que no aparezca en la cabina, mejor ponlo en Inactivo.`)) return;
+    setError(null);
+    try { await onEliminar(p.id); }
+    catch (err) {
+      console.error("Error eliminando el paquete:", err);
+      setError("No se pudo eliminar (puede tener ventas registradas). Ponlo en Inactivo para quitarlo de la cabina.");
+    }
+  };
+
+  const repetido = paquetes.some((p: any) => p.activo !== false && p.num_fotos === numFotos && !!p.incluye_mini_strip === miniStrip);
+
+  const crear = async () => {
+    const n = Number(precioNuevo);
+    if (!nombre.trim()) { setError("Ponle un nombre al paquete."); return; }
+    if (precioNuevo === "" || !Number.isFinite(n) || n < 0) { setError("Escribe un precio válido (0 o más)."); return; }
+    setError(null);
+    setCreando(true);
+    try {
+      const orden = paquetes.reduce((m: number, p: any) => Math.max(m, Number(p.orden) || 0), 0) + 1;
+      await onCrear({ nombre: nombre.trim(), num_fotos: numFotos, incluye_mini_strip: miniStrip, precio: n, orden });
+      setNombre(""); setPrecioNuevo(""); setMiniStrip(false);
+    } catch (err) {
+      console.error("Error creando el paquete:", err);
+      setError("No se pudo crear el paquete. Revisa tu conexión o tus permisos (corre la migración 004).");
+    } finally {
+      setCreando(false);
+    }
+  };
+
   return (
-    <div className="space-y-8 max-w-3xl">
+    <div className="space-y-10 max-w-3xl">
       <p className="text-sm font-light text-[#0d0d0d]/60">
-        Elige cuánto cobra la cabina por cada paquete. Los cambios llegan solos a la cabina; no hace falta reiniciarla.
+        Elige qué paquetes ofrece la cabina y cuánto cobra cada uno. Los cambios llegan solos a la cabina (en menos de un minuto); no hace falta reiniciarla.
       </p>
+
+      {/* Nuevo paquete */}
+      <div className="border border-[#0d0d0d]/10 p-6 space-y-4">
+        <p className="text-[10px] uppercase tracking-[0.2em] text-[#0d0d0d]/40">Nuevo paquete</p>
+        <div className="flex flex-wrap items-end gap-4">
+          <label className="flex-1 min-w-[180px]">
+            <span className="block text-[10px] uppercase tracking-[0.15em] text-[#0d0d0d]/40 mb-1">Nombre</span>
+            <input value={nombre} onChange={(e) => setNombre(e.target.value)} placeholder="Ej. 4 fotos + mini strip"
+              className="w-full px-3 py-2 bg-transparent border border-[#0d0d0d]/20 text-sm focus:outline-none focus:border-[#0d0d0d]/50" />
+          </label>
+          <label>
+            <span className="block text-[10px] uppercase tracking-[0.15em] text-[#0d0d0d]/40 mb-1">Fotos</span>
+            <select value={numFotos} onChange={(e) => setNumFotos(Number(e.target.value))}
+              className="px-3 py-2 bg-transparent border border-[#0d0d0d]/20 text-sm focus:outline-none">
+              {[2, 3, 4].map((n) => <option key={n} value={n}>{n}</option>)}
+            </select>
+          </label>
+          <label className="flex items-center gap-2 pb-2 text-sm">
+            <input type="checkbox" checked={miniStrip} onChange={(e) => setMiniStrip(e.target.checked)} />
+            Con mini strip
+          </label>
+          <label>
+            <span className="block text-[10px] uppercase tracking-[0.15em] text-[#0d0d0d]/40 mb-1">Precio (MXN)</span>
+            <input type="number" inputMode="decimal" min={0} step={1} value={precioNuevo} onChange={(e) => setPrecioNuevo(e.target.value)}
+              className="w-28 px-3 py-2 bg-transparent border border-[#0d0d0d]/20 text-sm text-right focus:outline-none focus:border-[#0d0d0d]/50" />
+          </label>
+          <button onClick={crear} disabled={creando}
+            className="px-5 py-2.5 bg-[#0d0d0d] text-[#e9e5dc] text-[10px] uppercase tracking-[0.2em] font-medium hover:bg-[#0d0d0d]/80 transition-colors disabled:opacity-30">
+            {creando ? "Creando…" : "Agregar"}
+          </button>
+        </div>
+        {repetido && (
+          <p className="text-[11px] font-light text-[#0d0d0d]/50">
+            Ya hay un paquete activo de {numFotos} fotos {miniStrip ? "con" : "sin"} mini strip. La cabina muestra un solo botón por combinación, así que usará el primero de la lista.
+          </p>
+        )}
+      </div>
+
       {paquetes.length === 0 ? (
         <p className="text-sm font-light text-[#0d0d0d]/30">No hay paquetes registrados.</p>
       ) : (
         <div className="border-t border-[#0d0d0d]/10">
-          {paquetes.map((p: any) => (
-            <div key={p.id} className="flex items-center gap-6 py-5 border-b border-[#0d0d0d]/10">
-              <div className="flex-1 min-w-0">
-                <p className="text-sm font-medium truncate">{p.nombre}</p>
-                <p className="text-[10px] uppercase tracking-[0.15em] text-[#0d0d0d]/40 mt-1">
-                  {p.num_fotos} fotos{p.incluye_mini_strip ? " · con mini strip" : ""}{p.activo === false ? " · inactivo" : ""}
-                </p>
+          {paquetes.map((p: any) => {
+            const activo = p.activo !== false;
+            return (
+              <div key={p.id} className={`flex items-center gap-4 py-5 border-b border-[#0d0d0d]/10 ${activo ? "" : "opacity-50"}`}>
+                <div className="flex-1 min-w-0">
+                  <p className="text-sm font-medium truncate">{p.nombre}</p>
+                  <p className="text-[10px] uppercase tracking-[0.15em] text-[#0d0d0d]/40 mt-1">
+                    {p.num_fotos} fotos{p.incluye_mini_strip ? " · con mini strip" : ""}{activo ? "" : " · inactivo"}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="text-sm text-[#0d0d0d]/40">$</span>
+                  <input type="number" inputMode="decimal" min={0} step={1} value={valor(p)}
+                    onChange={(e) => { setGuardado(null); setBorrador((prev) => ({ ...prev, [p.id]: e.target.value })); }}
+                    onKeyDown={(e) => e.key === "Enter" && cambiado(p) && guardar(p)}
+                    className="w-24 px-3 py-2 bg-transparent border border-[#0d0d0d]/20 text-sm text-right focus:outline-none focus:border-[#0d0d0d]/50" />
+                </div>
+                <button onClick={() => guardar(p)} disabled={!cambiado(p) || guardando === p.id}
+                  className="w-24 px-3 py-2 bg-[#0d0d0d] text-[#e9e5dc] text-[10px] uppercase tracking-[0.2em] font-medium hover:bg-[#0d0d0d]/80 transition-colors disabled:opacity-30">
+                  {guardando === p.id ? "…" : guardado === p.id ? "Guardado" : "Guardar"}
+                </button>
+                <button onClick={() => alternar(p)}
+                  className="w-24 px-3 py-2 border border-[#0d0d0d]/20 text-[10px] uppercase tracking-[0.15em] hover:border-[#0d0d0d]/50 transition-colors">
+                  {activo ? "Quitar" : "Poner"}
+                </button>
+                <button onClick={() => eliminar(p)} title="Eliminar para siempre"
+                  className="text-[10px] uppercase tracking-[0.15em] text-[#0d0d0d]/30 hover:text-red-500 transition-colors">
+                  Eliminar
+                </button>
               </div>
-              <div className="flex items-center gap-2">
-                <span className="text-sm text-[#0d0d0d]/40">$</span>
-                <input type="number" inputMode="decimal" min={0} step={1} value={valor(p)}
-                  onChange={(e) => { setGuardado(null); setBorrador((prev) => ({ ...prev, [p.id]: e.target.value })); }}
-                  onKeyDown={(e) => e.key === "Enter" && cambiado(p) && guardar(p)}
-                  className="w-24 px-3 py-2 bg-transparent border border-[#0d0d0d]/20 text-sm text-right focus:outline-none focus:border-[#0d0d0d]/50" />
-                <span className="text-[10px] uppercase tracking-[0.15em] text-[#0d0d0d]/40">MXN</span>
-              </div>
-              <button onClick={() => guardar(p)} disabled={!cambiado(p) || guardando === p.id}
-                className="w-28 px-4 py-2 bg-[#0d0d0d] text-[#e9e5dc] text-[10px] uppercase tracking-[0.2em] font-medium hover:bg-[#0d0d0d]/80 transition-colors disabled:opacity-30">
-                {guardando === p.id ? "Guardando…" : guardado === p.id ? "Guardado" : "Guardar"}
-              </button>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
+
+      {/* Fondo del mini strip */}
+      <div className="border border-[#0d0d0d]/10 p-6 space-y-4">
+        <p className="text-[10px] uppercase tracking-[0.2em] text-[#0d0d0d]/40">Fondo del mini strip</p>
+        <p className="text-sm font-light text-[#0d0d0d]/60">
+          En los paquetes con mini strip sale un solo mini strip, y esta imagen queda detrás de él en ese lado de la hoja (en lugar de blanco).
+          Mide <b>600 × 1800 px</b> (la mitad de la hoja); si es de otro tamaño se ajusta llenando el espacio.
+        </p>
+        <div className="flex items-center gap-5">
+          <div className="w-[70px] h-[210px] border border-[#0d0d0d]/15 bg-white flex items-center justify-center overflow-hidden">
+            {fondoMiniUrl
+              ? <img src={fondoMiniUrl} alt="Fondo del mini strip" className="w-full h-full object-cover" />
+              : <span className="text-[9px] uppercase tracking-[0.12em] text-[#0d0d0d]/30 text-center px-1">Blanco</span>}
+          </div>
+          <div className="space-y-2">
+            <button onClick={() => fondoRef.current?.click()} disabled={subiendoFondo}
+              className="block px-5 py-2.5 bg-[#0d0d0d] text-[#e9e5dc] text-[10px] uppercase tracking-[0.2em] font-medium hover:bg-[#0d0d0d]/80 transition-colors disabled:opacity-30">
+              {subiendoFondo ? "Subiendo…" : fondoMiniUrl ? "Cambiar fondo" : "Subir fondo"}
+            </button>
+            {fondoMiniUrl && (
+              <button onClick={quitarFondo} disabled={subiendoFondo}
+                className="block text-[10px] uppercase tracking-[0.15em] text-[#0d0d0d]/40 hover:text-red-500 transition-colors disabled:opacity-30">
+                Quitar (volver a blanco)
+              </button>
+            )}
+            <input ref={fondoRef} type="file" accept="image/png,image/jpeg,image/webp" className="hidden" onChange={elegirFondo} />
+          </div>
+        </div>
+      </div>
+
       {error && <p className="text-[10px] uppercase tracking-[0.15em] text-red-500">{error}</p>}
     </div>
   );

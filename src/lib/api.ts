@@ -147,6 +147,17 @@ export const api = {
   paquetes: {
     list: async () =>
       ok(await supabase.from("paquetes").select("*").order("orden", { ascending: true })),
+    crear: async (d: { nombre: string; num_fotos: number; incluye_mini_strip: boolean; precio: number; orden: number }) =>
+      ok(await supabase.from("paquetes").insert({ id: crypto.randomUUID(), activo: true, ...d }).select().single()),
+    setActivo: async (id: string, activo: boolean) => {
+      ok(await supabase.from("paquetes").update({ activo }).eq("id", id).select().single());
+      return { ok: true };
+    },
+    eliminar: async (id: string) => {
+      const filas: any[] = ok(await supabase.from("paquetes").delete().eq("id", id).select("id"));
+      if (!filas.length) throw new Error("No se eliminó (¿permisos?)");
+      return { ok: true };
+    },
     setPrecio: async (id: string, precio: number) => {
       ok(await supabase.from("paquetes").update({ precio }).eq("id", id).select().single());
       return { ok: true };
@@ -217,6 +228,17 @@ export const api = {
       const filas: any[] = ok(await supabase.from("cabinas").select("id, modo_cobro_activo"));
       if (!filas.length) return "cabina";
       return filas.every((c) => c.modo_cobro_activo) ? "cabina" : "evento";
+    },
+    // Fondo del mini strip (cabinas.fondo_mini_path)
+    fondoMini: async (): Promise<string | null> => {
+      const filas: any[] = ok(await supabase.from("cabinas").select("id, fondo_mini_path"));
+      return filas.find((c) => c.fondo_mini_path)?.fondo_mini_path ?? null;
+    },
+    setFondoMini: async (ruta: string | null) => {
+      const filas: any[] = ok(
+        await supabase.from("cabinas").update({ fondo_mini_path: ruta }).neq("id", "").select("id")
+      );
+      if (!filas.length) throw new Error("No se actualizó ninguna cabina (¿permisos?)");
     },
     // Modo prueba = la cabina NO imprime (cabinas.modo_prueba = true)
     prueba: async (): Promise<boolean> => {
