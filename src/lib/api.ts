@@ -32,7 +32,7 @@ function slug(texto: string): string {
 
 // frames (tabla de Unity) → forma que usa el dashboard
 function frameAMarco(f: any, usos = 0) {
-  return { ...f, usos, imagen_url: urlFrame(f.archivo_path), textura_url: urlFrame(f.textura_path) };
+  return { ...f, usos, imagen_url: urlFrame(f.archivo_path), textura_url: urlFrame(f.textura_path), fondo_mini_url: urlFrame(f.fondo_mini_path) };
 }
 
 // sesiones (tabla de Unity) → forma que usa el panel de pagos
@@ -85,6 +85,7 @@ export const api = {
       nombre: string;
       archivo_path?: string;
       textura_path?: string;
+      fondo_mini_path?: string;
       ancho_px?: number;
       alto_px?: number;
       fotos_compatibles?: number[];
@@ -107,6 +108,7 @@ export const api = {
             archivo_path: d.archivo_path ?? null,
             // solo se manda si hay textura (así funciona aunque la columna aún no exista)
             ...(d.textura_path ? { textura_path: d.textura_path } : {}),
+            ...(d.fondo_mini_path ? { fondo_mini_path: d.fondo_mini_path } : {}),
             ancho_px: d.ancho_px ?? null,
             alto_px: d.alto_px ?? null,
             fotos_compatibles: d.fotos_compatibles ?? [2, 3, 4],
@@ -127,6 +129,19 @@ export const api = {
       if (data.fotos_compatibles?.length) cambios.fotos_compatibles = data.fotos_compatibles;
       ok(await supabase.from("frames").update(cambios).eq("id", id).select().single());
       return { ok: true };
+    },
+
+    // Pone, cambia o quita (null) el fondo del mini strip de un marco ya subido
+    setFondoMini: async (id: string, fondo_mini_path: string | null) => {
+      const fila = ok(
+        await supabase
+          .from("frames")
+          .update({ fondo_mini_path, actualizado_en: new Date().toISOString() })
+          .eq("id", id)
+          .select()
+          .single()
+      );
+      return fila;
     },
 
     // Pone o reemplaza la textura de un marco ya subido
@@ -228,17 +243,6 @@ export const api = {
       const filas: any[] = ok(await supabase.from("cabinas").select("id, modo_cobro_activo"));
       if (!filas.length) return "cabina";
       return filas.every((c) => c.modo_cobro_activo) ? "cabina" : "evento";
-    },
-    // Fondo del mini strip (cabinas.fondo_mini_path)
-    fondoMini: async (): Promise<string | null> => {
-      const filas: any[] = ok(await supabase.from("cabinas").select("id, fondo_mini_path"));
-      return filas.find((c) => c.fondo_mini_path)?.fondo_mini_path ?? null;
-    },
-    setFondoMini: async (ruta: string | null) => {
-      const filas: any[] = ok(
-        await supabase.from("cabinas").update({ fondo_mini_path: ruta }).neq("id", "").select("id")
-      );
-      if (!filas.length) throw new Error("No se actualizó ninguna cabina (¿permisos?)");
     },
     // Modo prueba = la cabina NO imprime (cabinas.modo_prueba = true)
     prueba: async (): Promise<boolean> => {

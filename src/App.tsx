@@ -80,7 +80,6 @@ function Dashboard({ onSalir }: { onSalir: () => void }) {
   const [guardandoModo, setGuardandoModo] = useState(false);
   const [prueba, setPrueba] = useState(false);
   const [guardandoPrueba, setGuardandoPrueba] = useState(false);
-  const [fondoMini, setFondoMini] = useState<string | null>(null);
   const [marcos, setMarcos] = useState<any[]>([]);
   const [pagos, setPagos] = useState<any[]>([]);
   const [eventos, setEventos] = useState<any[]>([]);
@@ -93,10 +92,9 @@ function Dashboard({ onSalir }: { onSalir: () => void }) {
 
   const cargarDatos = useCallback(async () => {
     // cada tabla carga por separado: si una falla (p. ej. permisos), las demás siguen
-    const [m, p, e, modoGuardado, perf, paq, pru, fmini] = await Promise.allSettled([
-      api.marcos.list(), api.pagos.list(), api.eventos.list(), api.cabinas.modo(), api.perfil.mio(), api.paquetes.list(), api.cabinas.prueba(), api.cabinas.fondoMini(),
+    const [m, p, e, modoGuardado, perf, paq, pru] = await Promise.allSettled([
+      api.marcos.list(), api.pagos.list(), api.eventos.list(), api.cabinas.modo(), api.perfil.mio(), api.paquetes.list(), api.cabinas.prueba(),
     ]);
-    if (fmini.status === "fulfilled") setFondoMini(fmini.value); else console.error("Error cargando el fondo del mini strip (¿falta la migración 005?):", fmini.reason);
     if (pru.status === "fulfilled") setPrueba(pru.value); else console.error("Error cargando modo prueba (¿falta la columna modo_prueba? corre la migración 003):", pru.reason);
     if (perf.status === "fulfilled") setPerfil(perf.value); else console.error("Error cargando el perfil (se trata como cabina):", perf.reason);
     if (paq.status === "fulfilled") setPaquetes(paq.value); else console.error("Error cargando paquetes:", paq.reason);
@@ -237,7 +235,18 @@ function Dashboard({ onSalir }: { onSalir: () => void }) {
         <div className="mx-12 border-t border-[#0d0d0d]/10 mb-10" />
         <div className="px-12 pb-12">
           {navActivo === "resumen" && <Resumen totalIngresos={totalIngresos} totalFotos={totalFotos} marcosActivos={marcosActivos} boothActivo={boothActivo} setBoothActivo={setBoothActivo} pagos={pagos} marcos={marcos} />}
-          {navActivo === "marcos" && <Marcos marcos={marcos} toggleMarco={toggleMarco} arrastreEncima={arrastreEncima} setArrastreEncima={setArrastreEncima} esAdmin={esAdmin} onTextura={async (id: string, file: File) => {
+          {navActivo === "marcos" && <Marcos marcos={marcos} toggleMarco={toggleMarco} arrastreEncima={arrastreEncima} setArrastreEncima={setArrastreEncima} esAdmin={esAdmin} onFondoMini={async (id: string, file: File | null) => {
+            const anterior = marcos.find((x) => x.id === id)?.fondo_mini_path;
+            const ruta = file ? await subirImagenMarco(file) : null;
+            try {
+              const fila = await api.marcos.setFondoMini(id, ruta);
+              setMarcos((prev) => prev.map((x) => x.id === id ? { ...x, fondo_mini_path: fila.fondo_mini_path, fondo_mini_url: urlMarco(fila.fondo_mini_path) } : x));
+              if (anterior) await borrarArchivoMarco(anterior);
+            } catch (err) {
+              if (ruta) await borrarArchivoMarco(ruta);
+              throw err;
+            }
+          }} onTextura={async (id: string, file: File) => {
             const ruta = await subirImagenMarco(file);
             try {
               const anterior = marcos.find((x) => x.id === id)?.textura_path;
@@ -248,16 +257,19 @@ function Dashboard({ onSalir }: { onSalir: () => void }) {
               await borrarArchivoMarco(ruta);
               throw err;
             }
-          }} onCrear={async (nombre: string, archivo: File, meta: MetaMarco, textura?: File | null) => {
+          }} onCrear={async (nombre: string, archivo: File, meta: MetaMarco, textura?: File | null, fondoMini?: File | null) => {
             const archivo_path = await subirImagenMarco(archivo);
             let textura_path: string | undefined;
+            let fondo_mini_path: string | undefined;
             try {
               if (textura) textura_path = await subirImagenMarco(textura);
+              if (fondoMini) fondo_mini_path = await subirImagenMarco(fondoMini);
               const m = await api.marcos.create({
                 id: nuevoIdMarco(nombre),
                 nombre,
                 archivo_path,
                 textura_path,
+                fondo_mini_path,
                 ancho_px: meta.ancho_px,
                 alto_px: meta.alto_px,
                 fotos_compatibles: [meta.fotos],
@@ -268,6 +280,7 @@ function Dashboard({ onSalir }: { onSalir: () => void }) {
             } catch (err) {
               await borrarArchivoMarco(archivo_path);   // no dejar el PNG sin registro
               if (textura_path) await borrarArchivoMarco(textura_path);
+              if (fondo_mini_path) await borrarArchivoMarco(fondo_mini_path);
               throw err;
             }
           }} />}
@@ -275,23 +288,7 @@ function Dashboard({ onSalir }: { onSalir: () => void }) {
             onGuardar={async (id: string, precio: number) => { await api.paquetes.setPrecio(id, precio); setPaquetes((prev) => prev.map((p) => p.id === id ? { ...p, precio } : p)); }}
             onToggle={async (id: string, activo: boolean) => { await api.paquetes.setActivo(id, activo); setPaquetes((prev) => prev.map((p) => p.id === id ? { ...p, activo } : p)); }}
             onCrear={async (d: any) => { const nuevo = await api.paquetes.crear(d); setPaquetes((prev) => [...prev, nuevo]); }}
-            onEliminar={async (id: string) => { await api.paquetes.eliminar(id); setPaquetes((prev) => prev.filter((p) => p.id !== id)); }}
-            fondoMiniUrl={urlMarco(fondoMini)}
-            onSubirFondoMini={async (file: File) => {
-              const ruta = await subirImagenMarco(file);
-              try {
-                const anterior = fondoMini;
-                await api.cabinas.setFondoMini(ruta);
-                setFondoMini(ruta);
-                if (anterior) await borrarArchivoMarco(anterior);
-              } catch (err) { await borrarArchivoMarco(ruta); throw err; }
-            }}
-            onQuitarFondoMini={async () => {
-              const anterior = fondoMini;
-              await api.cabinas.setFondoMini(null);
-              setFondoMini(null);
-              if (anterior) await borrarArchivoMarco(anterior);
-            }} />}
+            onEliminar={async (id: string) => { await api.paquetes.eliminar(id); setPaquetes((prev) => prev.filter((p) => p.id !== id)); }} />}
           {navActivo === "admins" && esAdmin && <Admins miEmail={perfil.email} miCabinaId={perfil.cabina_id} />}
           {navActivo === "fotobooth" && <PanelFotobooth boothActivo={boothActivo} setBoothActivo={setBoothActivo} />}
           {navActivo === "pagos" && <Pagos pagos={pagos} totalIngresos={totalIngresos} eventos={eventos} onActualizar={async (id: string, estado: string) => { await api.pagos.update(id, { estado }); setPagos((prev) => prev.map((p) => p.id === id ? { ...p, estado } : p)); }} />}
@@ -367,7 +364,7 @@ function Resumen({ totalIngresos, totalFotos, marcosActivos, boothActivo, setBoo
 /* ─── Marcos ─── */
 const MAX_MARCO_MB = 10;
 
-function Marcos({ marcos, toggleMarco, arrastreEncima, setArrastreEncima, onCrear, onTextura, esAdmin }: any) {
+function Marcos({ marcos, toggleMarco, arrastreEncima, setArrastreEncima, onCrear, onTextura, onFondoMini, esAdmin }: any) {
   const [nombreNuevo, setNombreNuevo] = useState("");
   const [archivo, setArchivo] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
@@ -385,6 +382,57 @@ function Marcos({ marcos, toggleMarco, arrastreEncima, setArrastreEncima, onCrea
   const texturaCardRef = useRef<HTMLInputElement>(null);
   const destinoTextura = useRef<string | null>(null);
   const [subiendoTextura, setSubiendoTextura] = useState<string | null>(null);
+
+  // Fondo del mini strip (opcional): va detrás del mini strip en la hoja de los paquetes "+ Mini Strip"
+  const [fondo, setFondo] = useState<File | null>(null);
+  const [fondoPreview, setFondoPreview] = useState<string | null>(null);
+  const fondoRef = useRef<HTMLInputElement>(null);
+  const fondoCardRef = useRef<HTMLInputElement>(null);
+  const destinoFondo = useRef<string | null>(null);
+  const [subiendoFondo, setSubiendoFondo] = useState<string | null>(null);
+
+  const mensajeFondo = (f: File): string | null => {
+    if (!TIPOS_TEXTURA.includes(f.type)) return "El fondo debe ser PNG, JPG o WebP.";
+    if (f.size > MAX_MARCO_MB * 1024 * 1024) return `El fondo pesa más de ${MAX_MARCO_MB}MB.`;
+    return null;
+  };
+
+  const elegirFondo = (f: File | undefined | null) => {
+    if (!f) return;
+    const msg = mensajeFondo(f);
+    if (msg) { setError(msg); return; }
+    setError(null);
+    setFondo(f);
+    setFondoPreview(URL.createObjectURL(f));
+  };
+
+  const quitarFondo = () => {
+    setFondo(null);
+    setFondoPreview(null);
+    if (fondoRef.current) fondoRef.current.value = "";
+  };
+
+  const alElegirFondoDeMarco = async (e: ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    e.target.value = "";
+    const id = destinoFondo.current;
+    if (!f || !id) return;
+    const msg = mensajeFondo(f);
+    if (msg) { setError(msg); return; }
+    setError(null);
+    setSubiendoFondo(id);
+    try { await onFondoMini(id, f); }
+    catch (err) { console.error("Error subiendo el fondo del mini strip:", err); setError("No se pudo subir el fondo. Revisa tu conexión o tus permisos (corre la migración 006)."); }
+    finally { setSubiendoFondo(null); }
+  };
+
+  const quitarFondoDeMarco = async (id: string) => {
+    setError(null);
+    setSubiendoFondo(id);
+    try { await onFondoMini(id, null); }
+    catch (err) { console.error("Error quitando el fondo:", err); setError("No se pudo quitar el fondo."); }
+    finally { setSubiendoFondo(null); }
+  };
 
   const mensajeTextura = (f: File): string | null => {
     if (!TIPOS_TEXTURA.includes(f.type)) return "La textura debe ser PNG, JPG o WebP.";
@@ -423,6 +471,7 @@ function Marcos({ marcos, toggleMarco, arrastreEncima, setArrastreEncima, onCrea
 
   const limpiarArchivo = () => {
     quitarTextura();
+    quitarFondo();
     setArchivo(null);
     setPreviewUrl(null);
     setAnalisis(null);
@@ -478,7 +527,7 @@ function Marcos({ marcos, toggleMarco, arrastreEncima, setArrastreEncima, onCrea
         ancho_px: analisis.ancho,
         alto_px: analisis.alto,
         slots: analisis.huecos,
-      }, textura);
+      }, textura, fondo);
       setNombreNuevo("");
       limpiarArchivo();
     } catch (err: any) {
@@ -582,6 +631,27 @@ function Marcos({ marcos, toggleMarco, arrastreEncima, setArrastreEncima, onCrea
               <input ref={texturaRef} type="file" accept="image/png,image/jpeg,image/webp" className="hidden"
                 onChange={(e) => elegirTextura(e.target.files?.[0])} />
             </div>
+            <div className="flex flex-col items-center gap-2 mt-3 pt-3 border-t border-[#0d0d0d]/10 w-full max-w-md">
+              <p className="text-[9px] uppercase tracking-[0.2em] text-[#0d0d0d]/30">Fondo del mini strip (opcional)</p>
+              <p className="text-[10px] font-light text-[#0d0d0d]/40 text-center">
+                En los paquetes con mini strip sale un solo mini strip y esta imagen queda detrás, en ese lado de la hoja (en lugar de blanco).
+                Mide 600 × 1800 px; si es de otro tamaño se ajusta llenando el espacio.
+              </p>
+              {fondo ? (
+                <div className="flex items-center gap-3">
+                  {fondoPreview && <img src={fondoPreview} alt="Fondo" className="w-8 h-14 object-cover border border-[#0d0d0d]/20" />}
+                  <span className="text-[10px] font-light text-[#0d0d0d]/60 max-w-[200px] truncate">{fondo.name}</span>
+                  <button type="button" onClick={quitarFondo} className="text-[9px] uppercase tracking-[0.2em] text-[#0d0d0d]/30 hover:text-[#0d0d0d]/60">Quitar</button>
+                </div>
+              ) : (
+                <button type="button" onClick={() => fondoRef.current?.click()}
+                  className="px-4 py-1.5 text-[10px] uppercase tracking-[0.15em] border border-[#0d0d0d]/20 text-[#0d0d0d]/50 hover:border-[#0d0d0d]/50 transition-colors">
+                  Elegir fondo
+                </button>
+              )}
+              <input ref={fondoRef} type="file" accept="image/png,image/jpeg,image/webp" className="hidden"
+                onChange={(e) => elegirFondo(e.target.files?.[0])} />
+            </div>
             <button type="button" onClick={limpiarArchivo} className="text-[9px] uppercase tracking-[0.2em] text-[#0d0d0d]/30 hover:text-[#0d0d0d]/60 mt-1">
               Quitar archivo
             </button>
@@ -601,6 +671,7 @@ function Marcos({ marcos, toggleMarco, arrastreEncima, setArrastreEncima, onCrea
       </div>
       )}
       <input ref={texturaCardRef} type="file" accept="image/png,image/jpeg,image/webp" className="hidden" onChange={alElegirTexturaDeMarco} />
+      <input ref={fondoCardRef} type="file" accept="image/png,image/jpeg,image/webp" className="hidden" onChange={alElegirFondoDeMarco} />
       <div>
         <div className="flex items-center justify-between mb-6">
           <p className="text-[10px] uppercase tracking-[0.2em] text-[#0d0d0d]/40">Marcos instalados ({marcos.length})</p>
@@ -633,6 +704,24 @@ function Marcos({ marcos, toggleMarco, arrastreEncima, setArrastreEncima, onCrea
                       className="text-[8px] uppercase tracking-[0.15em] text-[#0d0d0d]/40 hover:text-[#0d0d0d]/80 underline underline-offset-2 mt-0.5 disabled:opacity-40">
                       {marco.textura_path ? "Cambiar textura" : "Subir textura"}
                     </button>
+                  )}
+                  <p className={`text-[8px] uppercase tracking-[0.12em] mt-1 ${marco.fondo_mini_path ? "text-[#0d0d0d]/40" : "text-[#0d0d0d]/25"}`}>
+                    {subiendoFondo === marco.id ? "Subiendo…" : marco.fondo_mini_path ? "Con fondo mini strip" : "Sin fondo mini strip"}
+                  </p>
+                  {esAdmin && (
+                    <div className="flex flex-col items-center">
+                      <button type="button" disabled={subiendoFondo === marco.id}
+                        onClick={() => { destinoFondo.current = marco.id; fondoCardRef.current?.click(); }}
+                        className="text-[8px] uppercase tracking-[0.15em] text-[#0d0d0d]/40 hover:text-[#0d0d0d]/80 underline underline-offset-2 mt-0.5 disabled:opacity-40">
+                        {marco.fondo_mini_path ? "Cambiar fondo" : "Subir fondo"}
+                      </button>
+                      {marco.fondo_mini_path && (
+                        <button type="button" disabled={subiendoFondo === marco.id} onClick={() => quitarFondoDeMarco(marco.id)}
+                          className="text-[8px] uppercase tracking-[0.15em] text-[#0d0d0d]/30 hover:text-red-500 mt-0.5 disabled:opacity-40">
+                          Quitar fondo
+                        </button>
+                      )}
+                    </div>
                   )}
                   {marco.archivo_path && (!marco.slots || marco.slots.length === 0) && (
                     <p className="text-[8px] uppercase tracking-[0.12em] text-red-500 mt-1" title="Sin huecos guardados: la cabina no puede usar este marco. Vuelve a subirlo.">Sin huecos</p>
@@ -1103,7 +1192,7 @@ function NuevaPassword({ onListo }: { onListo: () => void }) {
 }
 
 /* ─── Paquetes y precios ─── */
-function Precios({ paquetes, onGuardar, onToggle, onCrear, onEliminar, fondoMiniUrl, onSubirFondoMini, onQuitarFondoMini }: any) {
+function Precios({ paquetes, onGuardar, onToggle, onCrear, onEliminar }: any) {
   const [borrador, setBorrador] = useState<Record<string, string>>({});
   const [guardando, setGuardando] = useState<string | null>(null);
   const [guardado, setGuardado] = useState<string | null>(null);
@@ -1113,29 +1202,6 @@ function Precios({ paquetes, onGuardar, onToggle, onCrear, onEliminar, fondoMini
   const [miniStrip, setMiniStrip] = useState(false);
   const [precioNuevo, setPrecioNuevo] = useState("");
   const [creando, setCreando] = useState(false);
-  const [subiendoFondo, setSubiendoFondo] = useState(false);
-  const fondoRef = useRef<HTMLInputElement>(null);
-
-  const elegirFondo = async (e: ChangeEvent<HTMLInputElement>) => {
-    const f = e.target.files?.[0];
-    e.target.value = "";
-    if (!f) return;
-    if (!TIPOS_TEXTURA.includes(f.type)) { setError("El fondo debe ser PNG, JPG o WebP."); return; }
-    if (f.size > MAX_MARCO_MB * 1024 * 1024) { setError(`El fondo pesa más de ${MAX_MARCO_MB}MB.`); return; }
-    setError(null);
-    setSubiendoFondo(true);
-    try { await onSubirFondoMini(f); }
-    catch (err) { console.error("Error subiendo el fondo del mini strip:", err); setError("No se pudo subir el fondo. Revisa tu conexión o tus permisos (corre la migración 005)."); }
-    finally { setSubiendoFondo(false); }
-  };
-
-  const quitarFondo = async () => {
-    setError(null);
-    setSubiendoFondo(true);
-    try { await onQuitarFondoMini(); }
-    catch (err) { console.error("Error quitando el fondo:", err); setError("No se pudo quitar el fondo."); }
-    finally { setSubiendoFondo(false); }
-  };
 
   const valor = (p: any) => borrador[p.id] ?? String(p.precio ?? 0);
   const cambiado = (p: any) => borrador[p.id] !== undefined && Number(borrador[p.id]) !== Number(p.precio);
@@ -1278,35 +1344,6 @@ function Precios({ paquetes, onGuardar, onToggle, onCrear, onEliminar, fondoMini
           })}
         </div>
       )}
-
-      {/* Fondo del mini strip */}
-      <div className="border border-[#0d0d0d]/10 p-6 space-y-4">
-        <p className="text-[10px] uppercase tracking-[0.2em] text-[#0d0d0d]/40">Fondo del mini strip</p>
-        <p className="text-sm font-light text-[#0d0d0d]/60">
-          En los paquetes con mini strip sale un solo mini strip, y esta imagen queda detrás de él en ese lado de la hoja (en lugar de blanco).
-          Mide <b>600 × 1800 px</b> (la mitad de la hoja); si es de otro tamaño se ajusta llenando el espacio.
-        </p>
-        <div className="flex items-center gap-5">
-          <div className="w-[70px] h-[210px] border border-[#0d0d0d]/15 bg-white flex items-center justify-center overflow-hidden">
-            {fondoMiniUrl
-              ? <img src={fondoMiniUrl} alt="Fondo del mini strip" className="w-full h-full object-cover" />
-              : <span className="text-[9px] uppercase tracking-[0.12em] text-[#0d0d0d]/30 text-center px-1">Blanco</span>}
-          </div>
-          <div className="space-y-2">
-            <button onClick={() => fondoRef.current?.click()} disabled={subiendoFondo}
-              className="block px-5 py-2.5 bg-[#0d0d0d] text-[#e9e5dc] text-[10px] uppercase tracking-[0.2em] font-medium hover:bg-[#0d0d0d]/80 transition-colors disabled:opacity-30">
-              {subiendoFondo ? "Subiendo…" : fondoMiniUrl ? "Cambiar fondo" : "Subir fondo"}
-            </button>
-            {fondoMiniUrl && (
-              <button onClick={quitarFondo} disabled={subiendoFondo}
-                className="block text-[10px] uppercase tracking-[0.15em] text-[#0d0d0d]/40 hover:text-red-500 transition-colors disabled:opacity-30">
-                Quitar (volver a blanco)
-              </button>
-            )}
-            <input ref={fondoRef} type="file" accept="image/png,image/jpeg,image/webp" className="hidden" onChange={elegirFondo} />
-          </div>
-        </div>
-      </div>
 
       {error && <p className="text-[10px] uppercase tracking-[0.15em] text-red-500">{error}</p>}
     </div>
